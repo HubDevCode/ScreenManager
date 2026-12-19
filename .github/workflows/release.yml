@@ -1,0 +1,40 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 tests the code, builds the AppImage and publishes
+# both the AppImage and its SHA256SUMS as a GitHub release.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    # An old Ubuntu on purpose: the AppImage needs a glibc at least this recent.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build the AppImage
+        run: packaging/appimage/build.sh
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files="build/appimage/ScreenManager-*.AppImage build/appimage/SHA256SUMS"
+          # Running the workflow again replaces the files of the release.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            notes="packaging/release-notes/$GITHUB_REF_NAME.md"
+            gh release create "$GITHUB_REF_NAME" --verify-tag \
+              --title "ScreenManager ${GITHUB_REF_NAME#v}" --notes-file "$notes" $files
+          fi

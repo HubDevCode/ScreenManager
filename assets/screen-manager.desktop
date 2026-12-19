@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ScreenManager
+Comment=Arrange and configure displays on Hyprland and Niri
+Comment[it]=Disponi e configura gli schermi su Hyprland e Niri
+Exec=screen-manager
+Icon=screen-manager
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=display;monitor;screen;resolution;hyprland;niri;
+StartupWMClass=screen-manager
