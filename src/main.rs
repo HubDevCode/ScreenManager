@@ -37,9 +37,11 @@ struct App {
     compositor: String,
     monitors: Vec<Monitor>,
     selected: Option<usize>,
+    draft: Option<Monitor>,
     notice: String,
     last_poll: Option<Instant>,
     english: bool,
+    drag_total: egui::Vec2,
 }
 
 fn tr<'a>(english: bool, italian: &'a str, english_text: &'a str) -> &'a str {
@@ -63,21 +65,24 @@ fn read_monitors(compositor: &str) -> Result<Vec<Monitor>, String> {
         let json = command("hyprctl", &["monitors", "-j"])?;
         let raw: Vec<HyprMonitor> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         return Ok(raw.into_iter().map(|m| Monitor { name:m.name, description:m.description,
-            resolution:format!("{}x{}",m.width,m.height), refresh:m.refresh_rate,x:m.x,y:m.y,
-            scale:m.scale,enabled:true,modes:m.available_modes }).collect());
+            resolution:format!("{}x{}@{}",m.width,m.height,m.refresh_rate), refresh:m.refresh_rate,x:m.x,y:m.y,
+            scale:m.scale,enabled:true,modes:m.available_modes.into_iter().map(|s|s.trim_end_matches("Hz").to_string()).collect() }).collect());
     }
     if compositor == "Niri" {
         let json = command("niri", &["msg", "--json", "outputs"])?;
         let raw: NiriOutputs = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         return Ok(raw.0.into_iter().map(|(name,v)| {
-            let current = &v["current_mode"];
-            let resolution = format!("{}x{}", current["width"].as_i64().unwrap_or(0), current["height"].as_i64().unwrap_or(0));
-            let modes = v["modes"].as_array().into_iter().flatten().map(|m| format!("{}x{}@{}",m["width"].as_i64().unwrap_or(0),m["height"].as_i64().unwrap_or(0),m["refresh_rate"].as_f64().unwrap_or(0.0)/1000.0)).collect();
-            Monitor { name:name.clone(), description:name, resolution,
-                refresh:current["refresh_rate"].as_f64().unwrap_or(0.0)/1000.0,
-                x:v["logical"].as_array().and_then(|p|p.first()).and_then(|n|n.as_i64()).unwrap_or(0) as i32,
-                y:v["logical"].as_array().and_then(|p|p.get(1)).and_then(|n|n.as_i64()).unwrap_or(0) as i32,
-                scale:v["scale"].as_f64().unwrap_or(1.0),enabled:!current.is_null(),modes }
+            let current_idx=v["current_mode"].as_u64().map(|i|i as usize);
+            let current=current_idx.and_then(|i|v["modes"].as_array()?.get(i));
+            let label=|mode:&serde_json::Value| format!("{}x{}@{:.3}",mode["width"].as_u64().unwrap_or(0),mode["height"].as_u64().unwrap_or(0),mode["refresh_rate"].as_f64().unwrap_or(0.0)/1000.0);
+            let resolution=current.map(label).unwrap_or_default();
+            let modes:Vec<String>=v["modes"].as_array().into_iter().flatten().map(label).collect();
+            let logical=&v["logical"];
+            Monitor { name:name.clone(), description:format!("{} {}",v["make"].as_str().unwrap_or(""),v["model"].as_str().unwrap_or("")).trim().to_string(), resolution,
+                refresh:current.and_then(|mode|mode["refresh_rate"].as_f64()).unwrap_or(0.0)/1000.0,
+                x:logical["x"].as_i64().unwrap_or(0) as i32,
+                y:logical["y"].as_i64().unwrap_or(0) as i32,
+                scale:logical["scale"].as_f64().unwrap_or(1.0),enabled:current.is_some(),modes }
         }).collect());
     }
     Err("Avvia questa app dentro Hyprland o Niri.".into())
@@ -88,10 +93,9 @@ fn apply(compositor:&str,m:&Monitor)->Result<(),String>{
         let spec=format!("{},{},{}x{},{}",m.name,m.resolution,m.x,m.y,m.scale);
         command("hyprctl", &["keyword","monitor",&spec])?;
     } else if compositor=="Niri" {
-        let pos=format!("{},{}",m.x,m.y);
-        command("niri", &["msg","action","output",&m.name,"position",&pos])?;
-        command("niri", &["msg","action","output",&m.name,"scale",&m.scale.to_string()])?;
-        if !m.resolution.is_empty(){command("niri", &["msg","action","output",&m.name,"mode",&m.resolution])?;}
+        if !m.resolution.is_empty(){command("niri", &["msg","output",&m.name,"mode",&m.resolution])?;}
+        command("niri", &["msg","output",&m.name,"scale",&m.scale.to_string()])?;
+        command("niri", &["msg","output",&m.name,"position","set",&m.x.to_string(),&m.y.to_string()])?;
     }
     Ok(())
 }
@@ -147,7 +151,7 @@ impl eframe::App for App {
                 let color=if selected{egui::Color32::from_rgb(83,220,204)}else{egui::Color32::from_rgb(74,85,104)};
                 let resp=ui.selectable_label(selected,format!("  {}\n    {} · {:.0} Hz",m.name,m.resolution,m.refresh));
                 ui.painter().circle_filled(egui::pos2(resp.rect.left()+12.0,resp.rect.center().y),3.0,color);
-                if resp.clicked(){self.selected=Some(i);}
+                if resp.clicked(){self.selected=Some(i);self.draft=self.monitors.get(i).cloned();}
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min),|ui|{
                 ui.label(egui::RichText::new(tr(self.english,"AGGIORNAMENTO LIVE · 2s","LIVE UPDATE · 2s")).size(10.0).color(egui::Color32::GRAY));
@@ -156,20 +160,32 @@ impl eframe::App for App {
         });
         egui::SidePanel::right("settings").resizable(false).exact_width(245.0).show(ctx,|ui|{
             ui.add_space(14.0);
-            if let Some(i)=self.selected { if let Some(m)=self.monitors.get_mut(i){
+            if self.selected.is_some() && self.draft.is_none() {
+                self.draft=self.selected.and_then(|i|self.monitors.get(i).cloned());
+            }
+            if let Some(m)=self.draft.as_mut(){
                 ui.label(egui::RichText::new(tr(self.english,"PROPRIETÀ DISPLAY","DISPLAY SETTINGS")).small().strong().color(egui::Color32::GRAY));
                 ui.add_space(10.0);ui.label(egui::RichText::new(&m.name).size(21.0).strong());
                 ui.label(egui::RichText::new(&m.description).small().color(egui::Color32::GRAY));ui.add_space(18.0);
                 ui.label(egui::RichText::new(tr(self.english,"RISOLUZIONE","RESOLUTION")).small().strong().color(egui::Color32::GRAY));
-                egui::ComboBox::from_id_source("mode").selected_text(&m.resolution).width(205.0).show_ui(ui,|ui|{for mode in &m.modes {let res=mode.split('@').next().unwrap_or(mode);ui.selectable_value(&mut m.resolution,res.to_string(),mode);}});
+                egui::ComboBox::from_id_source("mode").selected_text(&m.resolution).width(205.0).show_ui(ui,|ui|{for mode in &m.modes {ui.selectable_value(&mut m.resolution,mode.clone(),mode);}});
                 ui.add_space(12.0);ui.label(egui::RichText::new(tr(self.english,"POSIZIONE DESKTOP","DESKTOP POSITION")).small().strong().color(egui::Color32::GRAY));
                 ui.horizontal(|ui|{ui.label("X");ui.add(egui::DragValue::new(&mut m.x).speed(10));ui.label("Y");ui.add(egui::DragValue::new(&mut m.y).speed(10));});
                 ui.add_space(12.0);ui.label(egui::RichText::new(tr(self.english,"SCALA UI","UI SCALE")).small().strong().color(egui::Color32::GRAY));
                 ui.add(egui::Slider::new(&mut m.scale,0.5..=3.0).step_by(0.05).suffix("×"));
                 ui.add_space(12.0);ui.label(egui::RichText::new(tr(self.english,"FREQUENZA","REFRESH RATE")).small().strong().color(egui::Color32::GRAY));
                 ui.label(format!("{:.2} Hz",m.refresh));ui.add_space(20.0);
-                if ui.add_sized([ui.available_width(),40.0],egui::Button::new(egui::RichText::new(tr(self.english,"Applica modifiche","Apply changes")).strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(26,139,133))).clicked(){match apply(&self.compositor,m){Ok(())=>self.notice=tr(self.english,"Modifiche applicate","Changes applied").into(),Err(e)=>self.notice=e};}
-            }} else {
+                if ui.add_sized([ui.available_width(),40.0],egui::Button::new(egui::RichText::new(tr(self.english,"Applica modifiche","Apply changes")).strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(26,139,133))).clicked(){
+                    match apply(&self.compositor,m){
+                        Ok(())=>{
+                            self.notice=tr(self.english,"Modifiche applicate","Changes applied").into();
+                            self.refresh();
+                            self.draft=self.selected.and_then(|i|self.monitors.get(i).cloned());
+                        },
+                        Err(e)=>self.notice=e,
+                    }
+                }
+            } else {
                 ui.label(egui::RichText::new(tr(self.english,"NESSUN DISPLAY SELEZIONATO","NO DISPLAY SELECTED")).small().strong().color(egui::Color32::GRAY));
                 ui.add_space(8.0);ui.label(tr(self.english,"Seleziona uno schermo per visualizzare e modificare le sue impostazioni.","Select a display to view and change its settings."));
             }
@@ -189,7 +205,7 @@ impl eframe::App for App {
             let monitor_views=self.monitors.clone();
             for (i,m) in monitor_views.iter().enumerate(){
                 let w=(m.resolution.split('x').next().and_then(|s|s.parse::<f32>().ok()).unwrap_or(1920.0)*scale).clamp(112.0,270.0);
-                let h=(m.resolution.split('x').nth(1).and_then(|s|s.parse::<f32>().ok()).unwrap_or(1080.0)*scale).clamp(76.0,185.0);
+                let h=(m.resolution.split('x').nth(1).and_then(|s|s.split('@').next()).and_then(|s|s.parse::<f32>().ok()).unwrap_or(1080.0)*scale).clamp(76.0,185.0);
                 let p=egui::pos2(rect.center().x+(m.x as f32*scale)-w/2.0,rect.center().y+(m.y as f32*scale)-h/2.0);
                 let r=egui::Rect::from_min_size(p,egui::vec2(w,h));
                 let active=self.selected==Some(i);
@@ -200,16 +216,20 @@ impl eframe::App for App {
                 painter.text(egui::pos2(r.center().x,r.center().y-7.0),egui::Align2::CENTER_CENTER,&m.name,egui::FontId::proportional(16.0),egui::Color32::WHITE);
                 painter.text(egui::pos2(r.center().x,r.center().y+14.0),egui::Align2::CENTER_CENTER,format!("{}  ·  {:.0} Hz",m.resolution,m.refresh),egui::FontId::proportional(11.0),egui::Color32::from_rgb(157,171,191));
                 let response=ui.interact(r,ui.id().with(i),egui::Sense::click_and_drag());
-                if response.clicked() { self.selected=Some(i); }
+                if response.clicked() { self.selected=Some(i);self.draft=self.monitors.get(i).cloned(); }
+                if response.drag_started(){self.drag_total=egui::Vec2::ZERO;}
                 if response.dragged() {
-                    self.selected=Some(i);
+                    if self.selected!=Some(i){self.selected=Some(i);self.draft=self.monitors.get(i).cloned();}
+                    let delta=response.drag_delta()-self.drag_total;
+                    self.drag_total=response.drag_delta();
                     if let Some(monitor)=self.monitors.get_mut(i) {
-                        monitor.x+=(response.drag_delta().x/scale).round() as i32;
-                        monitor.y+=(response.drag_delta().y/scale).round() as i32;
+                        monitor.x+=(delta.x/scale).round() as i32;
+                        monitor.y+=(delta.y/scale).round() as i32;
                     }
                     self.last_poll=Some(Instant::now());
                 }
                 if response.drag_stopped() {
+                    self.drag_total=egui::Vec2::ZERO;
                     if let Some(monitor)=self.monitors.get(i).cloned() {
                         match apply(&self.compositor,&monitor) {
                             Ok(())=>self.notice=format!("{}: {}",tr(self.english,"Posizione aggiornata","Position updated"),monitor.name),
